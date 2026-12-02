@@ -3,8 +3,8 @@ name: question
 description: Answer a question about how things are right now — this codebase, its history, its behavior, a library, an error. Investigates and answers with evidence. Changes nothing, ever.
 disable-model-invocation: true
 argument-hint: "<what you want to know>"
-disallowed-tools: ["Write", "Edit", "NotebookEdit"]
-allowed-tools: ["Read", "Grep", "Glob", "WebSearch", "WebFetch", "Agent", "AskUserQuestion", "Bash(git status:*)", "Bash(git log:*)", "Bash(git diff:*)", "Bash(git show:*)", "Bash(git blame:*)", "Bash(git branch --show-current)", "Bash(rg:*)", "Bash(ls:*)", "Bash(wc:*)"]
+disallowed-tools: ["Write", "Edit", "NotebookEdit", "WebSearch", "WebFetch", "Agent"]
+allowed-tools: ["Read", "Grep", "Glob", "AskUserQuestion"]
 ---
 
 # question Skill
@@ -24,9 +24,11 @@ Unlike `/brainstorm`, this skill has **no escape hatch**. There is no phrasing, 
 
 **If the user asks you to save the answer to a file:** answer the question first, then say you don't write files inside `/question`, and ask whether they want it written. Wait. If they confirm, the write is ordinary work that happens *after* the answer is delivered — name the exact path back to them before doing it. Never write on the strength of the original request alone.
 
-`Write`, `Edit` and `NotebookEdit` are removed from your tool pool by this skill's `disallowed-tools`, so the rule holds mechanically, not just on trust.
+`Write`, `Edit` and `NotebookEdit` are removed from your tool pool by this skill's `disallowed-tools`, so the rule holds mechanically, not just on trust. So is `Agent`: a subagent would not inherit the restriction.
 
-Subagents are the one place it does not. A subagent does not read this file and does not inherit the tool restriction — the agent *type* is the enforcement. Spawn read-only types (`Explore`) only, never `general-purpose`.
+No Bash command is pre-approved: one that writes (`git diff --output`, `rg --pre`) would otherwise run without a prompt. Plain read-only commands still work and may ask first.
+
+**Nothing leaves the machine.** `WebSearch` and `WebFetch` are removed too: the repo may hold client data, and a search query or a URL would carry it out. If the answer lives outside the repo, say so and stop.
 
 ## How to answer
 
@@ -39,8 +41,6 @@ Subagents are the one place it does not. A subagent does not read this file and 
 ## What you MAY do
 
 - Read files, search the codebase, run read-only shell commands.
-- Spawn read-only subagents for wide searches across many files.
-- Search the web when the answer lives outside the repo — a library's behavior, an error message, an API.
 - Ask a clarifying question when the question is ambiguous enough that you'd otherwise answer the wrong one.
 
 ## What you MUST NOT do

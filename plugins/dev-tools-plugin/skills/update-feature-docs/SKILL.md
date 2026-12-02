@@ -183,7 +183,7 @@ If the feature already exists in the index, update its description if needed.
 
 ### Step 6: Validate
 
-- Validate all mermaid diagrams using the mermaid MCP server
+- Check every mermaid diagram's syntax by reading it carefully. Never send a diagram to an outside validator or renderer: it describes the system and may name clients
 - Verify all file paths referenced in the Changes Summary still exist
 - Verify internal links are correct
 
@@ -201,7 +201,6 @@ Feature documented: <Feature Name>
 ## Important
 
 - Always use mermaid diagrams — at minimum one diagram showing the feature's architecture or flow
-- Use the mermaid MCP server (`mcp__plugin_dev-tools-plugin_mermaid__validate_and_render_mermaid_diagram`) to validate diagram syntax
 - Base everything on actual code changes — do not speculate about intent
 - If the feature modifies existing architecture, note what changed from the previous state
 - Omit sections that have no relevant content (e.g., no API changes) rather than leaving them empty

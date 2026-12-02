@@ -227,7 +227,7 @@ In **Update mode**, preserve any custom links or sections while ensuring all sta
 
 - Verify all generated files exist and are non-empty
 - Verify all internal links in docs/README.md point to real files
-- Validate any mermaid diagrams using the mermaid MCP server
+- Check every mermaid diagram's syntax by reading it carefully. Never send a diagram to an outside validator or renderer: it describes the system and may name clients
 
 ## Output
 
@@ -247,7 +247,6 @@ Documentation [created|updated]:
 ## Important
 
 - Always use mermaid diagrams — never ASCII art or external image links
-- Use the mermaid MCP server (`mcp__plugin_dev-tools-plugin_mermaid__validate_and_render_mermaid_diagram`) to validate diagram syntax
 - Base ALL content on actual codebase analysis — never speculate or assume
 - Keep generated docs concise — they are starting points to be expanded
 - Never include actual secrets, credentials, or sensitive data

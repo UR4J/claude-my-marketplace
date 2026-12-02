@@ -15,6 +15,12 @@
 #   push --force, reset, clean, rebase, stash, cherry-pick, amend,
 #   merge --admin, or delete a branch whose commits are not safely merged.
 #
+# It writes only inside the one repo it was given: its working tree and its
+# own .git folder (temporary files go there too, never to /tmp). So it refuses
+# a linked worktree or a submodule, whose .git is a file pointing elsewhere,
+# and `discover` refuses a folder that holds more than one repo. It merges a
+# PR only when asked to with --merge.
+#
 # Fast-forwards aside, the one merge it starts locally is origin/<base> into
 # the feature branch, and only when the PR would conflict -- after everything
 # is committed and pushed, so the tree is clean. That leaves the history linear enough for a
@@ -28,28 +34,20 @@
 # 4) is not a failure: the base merge is waiting for its conflicts to be
 # edited, then `continue`.
 #
-# LINKED WORKTREES (claude -w)
-#
-# git lets only one checkout hold a branch, and the main checkout holds the
-# base branch. So in a linked worktree "back on base and pulled" means: fast-
-# forward the base branch where it is checked out (--ff-only; local changes
-# there that would be overwritten turn it into a note, never a STOP -- the PR
-# is merged by then), and park this worktree on origin/<base> as a detached
-# HEAD. A detached HEAD on origin/<base> is a valid start: the next run ships
-# new work from it on a new branch.
-#
 # USAGE
 #
 #   git-pr.sh discover [dir]
 #   git-pr.sh status   <repo> [--base <branch>]
 #   git-pr.sh sync     <repo> [--base <branch>]
-#   git-pr.sh ship     <repo> --message-file - [--new-branch <name>] [--base <branch>] [--no-merge] <<'MSG'
+#   git-pr.sh ship     <repo> --message-file - [--new-branch <name>] [--base <branch>] [--merge] <<'MSG'
 #   <title>
 #
 #   <PR body>
 #   MSG
-#   git-pr.sh continue <repo> [--base <branch>] [--no-merge]
+#   git-pr.sh continue <repo> [--base <branch>] [--merge]
 #   git-pr.sh abort    <repo> [--base <branch>]
+#
+# Without --merge, ship and continue stop once the PR is open.
 #
 # `--message-file -` reads the message from stdin, so no message file is ever
 # written into a working tree, where `git add -A` would commit it. A real
@@ -58,6 +56,9 @@
 # bash 3.2: /bin/bash on a fresh Mac. No mapfile, no ${var,,}.
 
 set -uo pipefail
+# Only the repo given on the command line: never a GIT_DIR or index set
+# elsewhere in the environment.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR
 
 MAX_NEW_FILES=300
 MAX_NEW_FILE_BYTES=5000000
@@ -83,9 +84,6 @@ g() { git -C "$REPO" "$@"; }
 # Last lines of a failed command, indented, so a STOP explains itself.
 tail_of() { printf '%s\n' "$1" | tail -n 8 | sed 's/^/    /'; }
 
-# A failed command's first lines on one line, for a RESULT note.
-one_line() { printf '%s\n' "$1" | sed -n '1,3p' | tr '\t\n' '  ' | sed 's/  */ /g;s/ $//' | cut -c1-200; }
-
 # ---------------------------------------------------------------------------
 # arguments
 
@@ -97,7 +95,7 @@ REPO=""
 BASE_OPT=""
 MSG_FILE=""
 NEW_BRANCH=""
-NO_MERGE=0
+MERGE=0
 
 if [ "$CMD" != "discover" ]; then
   [ $# -ge 1 ] || usage
@@ -110,29 +108,29 @@ while [ $# -gt 0 ]; do
     --base) BASE_OPT="${2:-}"; shift 2 ;;
     --message-file) MSG_FILE="${2:-}"; shift 2 ;;
     --new-branch) NEW_BRANCH="${2:-}"; shift 2 ;;
-    --no-merge) NO_MERGE=1; shift ;;
+    --merge) MERGE=1; shift ;;
     *) if [ "$CMD" = "discover" ] && [ -z "$REPO" ]; then REPO="$1"; shift; else usage; fi ;;
   esac
 done
 
 # ---------------------------------------------------------------------------
-# discover: repos directly under the folder, or the folder itself
+# discover: the one repo -- the folder itself, or the one repo directly under
+# it. More than one is a STOP: a run never spreads over several repos.
 
 if [ "$CMD" = "discover" ]; then
   dir="${REPO:-.}"
   [ -d "$dir" ] || stop "$dir is not a folder"
-  found=0
+  found=""
+  count=0
+  [ -e "$dir/.git" ] && { found="$(cd "$dir" && pwd)"; count=1; }
   for d in "$dir"/*/; do
     if [ -e "${d}.git" ]; then
-      echo "REPO $(cd "$d" && pwd)"
-      found=1
+      found="$(cd "$d" && pwd)"
+      count=$((count + 1))
     fi
   done
-  if [ $found -eq 0 ] && [ -e "$dir/.git" ]; then
-    echo "REPO $(cd "$dir" && pwd)"
-    found=1
-  fi
-  [ $found -eq 1 ] || echo "NO_REPOS"
+  [ $count -le 1 ] || stop "$count repos in $(cd "$dir" && pwd) (the folder and the folders directly under it) -- run git-pr inside the one repo you mean"
+  if [ $count -eq 1 ]; then echo "REPO $found"; else echo "NO_REPOS"; fi
   exit 0
 fi
 
@@ -140,10 +138,13 @@ fi
 # shared state
 
 [ -d "$REPO" ] || stop "$REPO is not a folder"
-# Physical path: `git worktree list` prints physical paths, and base_holder
-# compares against them.
+# Physical path: the message-file check below compares against one.
 REPO="$(cd "$REPO" && pwd -P)"
 [ -e "$REPO/.git" ] || stop "$REPO is not a git repo"
+# A linked worktree's or a submodule's .git is a file that points to a git
+# folder outside this repo. Writing there is out of bounds.
+[ -d "$REPO/.git" ] || stop "$REPO is a linked worktree or a submodule -- run git-pr in a plain clone"
+GITDIR="$REPO/.git"
 g remote get-url origin >/dev/null 2>&1 || stop "$REPO has no remote named origin"
 
 read_state() {
@@ -164,20 +165,7 @@ read_state() {
   [ -n "$BASE" ] || stop "cannot find the default branch (no origin/HEAD, origin/main or origin/master)"
   g show-ref --verify --quiet "refs/remotes/origin/$BASE" || stop "origin/$BASE does not exist"
 
-  GITDIR="$(g rev-parse --absolute-git-dir)"
-  IS_WORKTREE=0
-  [ "$GITDIR" = "$(g rev-parse --path-format=absolute --git-common-dir)" ] || IS_WORKTREE=1
-
-  # A detached HEAD on origin/BASE is where a finished worktree is parked (see
-  # LINKED WORKTREES); work started there ships on a new branch, like work on
-  # BASE itself. Any other detached HEAD needs a human.
-  DETACHED=0
-  if ! CUR="$(g symbolic-ref --quiet --short HEAD)"; then
-    g merge-base --is-ancestor HEAD "origin/$BASE" 2>/dev/null \
-      || stop "detached HEAD that is not on origin/$BASE -- check out a branch first"
-    DETACHED=1
-    CUR="(detached HEAD on origin/$BASE)"
-  fi
+  CUR="$(g symbolic-ref --quiet --short HEAD)" || stop "detached HEAD -- check out a branch first"
 
   for f in REBASE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
     [ -e "$GITDIR/$f" ] && stop "a rebase, cherry-pick or revert is in progress"
@@ -186,7 +174,7 @@ read_state() {
   # ship). It is resumed with `continue`. Any other merge needs a human.
   RESOLVING=0
   if [ -e "$GITDIR/MERGE_HEAD" ]; then
-    if [ $DETACHED -eq 0 ] && [ "$CUR" != "$BASE" ] \
+    if [ "$CUR" != "$BASE" ] \
       && g merge-base --is-ancestor MERGE_HEAD "origin/$BASE" 2>/dev/null; then
       RESOLVING=1
     else
@@ -204,7 +192,7 @@ read_state() {
 
   if [ $RESOLVING -eq 1 ]; then
     CASE="RESOLVING"
-  elif [ $DETACHED -eq 1 ] || [ "$CUR" = "$BASE" ]; then
+  elif [ "$CUR" = "$BASE" ]; then
     if [ "$AHEAD" -gt 0 ]; then
       CASE="STOP"
       WHY="$BASE has $AHEAD commit(s) that are not on origin/$BASE -- move them to a branch by hand"
@@ -233,27 +221,41 @@ read_state() {
   fi
 }
 
+# New files `git add -A` would commit: untracked, or already staged. -z keeps
+# a path with spaces or diacritics unquoted, so its name is matched as it is.
+new_paths() {
+  g ls-files -z --others --exclude-standard
+  g diff -z --cached --name-only --no-renames --diff-filter=A
+}
+
+# Every path the commit would add or change: the new files, plus tracked
+# files changed (staged or not) since HEAD.
+changed_paths() {
+  new_paths
+  g diff -z --name-only --no-renames --diff-filter=d HEAD 2>/dev/null
+}
+
 # Guard what `git add -A` would pick up. Prints the first problem, or nothing.
-# Only NEW files are checked: a tracked file is already in the repo, so
-# committing a change to it exposes nothing new.
+# Names are checked on every changed path, ignoring case -- a tracked .env
+# that gets a real key is as bad as a new one. Count and size only on new files.
 new_files_problem() {
-  local list count path base size
-  list="$(g ls-files --others --exclude-standard)"
-  [ -n "$list" ] || return 0
-  count="$(printf '%s\n' "$list" | wc -l | tr -d ' ')"
-  if [ "$count" -gt "$MAX_NEW_FILES" ]; then
-    echo "$count new untracked files -- check .gitignore (build output? node_modules?)"
-    return 0
-  fi
-  while IFS= read -r path; do
-    base="${path##*/}"
+  local count=0 path base size
+  while IFS= read -r -d '' path; do
+    base="$(printf '%s' "${path##*/}" | tr '[:upper:]' '[:lower:]')"
     case "$base" in
       .env.example|.env.sample|.env.template) ;;
       .env|.env.*|*.pem|*.key|*.p12|*.pfx|*.agekey|keys.txt|id_rsa*|id_ed25519*|id_ecdsa*|\
-      *credentials*.json|serviceAccountKey.json|*.tfstate|*.tfstate.backup|.npmrc|.pypirc|.netrc)
-        echo "new file '$path' looks like a secret -- add it to .gitignore, or commit it by hand"
+      *credentials*.json|serviceaccountkey.json|*.tfstate|*.tfstate.backup|.npmrc|.pypirc|.netrc)
+        echo "file '$path' looks like a secret -- add it to .gitignore, or commit it by hand"
         return 0 ;;
     esac
+  done < <(changed_paths)
+  while IFS= read -r -d '' path; do
+    count=$((count + 1))
+    if [ "$count" -gt "$MAX_NEW_FILES" ]; then
+      echo "more than $MAX_NEW_FILES new files -- check .gitignore (build output? node_modules?)"
+      return 0
+    fi
     if [ -f "$REPO/$path" ]; then
       size="$(wc -c < "$REPO/$path" | tr -d ' ')"
       if [ "$size" -gt "$MAX_NEW_FILE_BYTES" ]; then
@@ -261,9 +263,7 @@ new_files_problem() {
         return 0
       fi
     fi
-  done <<EOF
-$list
-EOF
+  done < <(new_paths)
 }
 
 nwo() {
@@ -294,10 +294,10 @@ tip_with_worktree() {
     g rev-parse HEAD
     return
   fi
-  dir="$(mktemp -d "${TMPDIR:-/tmp}/git-pr-idx.XXXXXX")" || return 1
+  dir="$(mktemp -d "$GITDIR/git-pr-idx.XXXXXX")" || return 1
   # A copy of the real index keeps git's stat cache, so only changed files are
   # hashed. No index yet: git starts an empty one.
-  cp "$(g rev-parse --path-format=absolute --git-path index)" "$dir/index" 2>/dev/null
+  cp "$GITDIR/index" "$dir/index" 2>/dev/null
   if GIT_INDEX_FILE="$dir/index" git -C "$REPO" add -A >/dev/null 2>&1 \
     && tree="$(GIT_INDEX_FILE="$dir/index" git -C "$REPO" write-tree 2>/dev/null)"; then
     rm -rf "$dir"
@@ -373,51 +373,11 @@ pull_base() {
   out="$(g pull --ff-only origin "$BASE" 2>&1)" || { tail_of "$out"; stop "git pull --ff-only origin $BASE failed"; }
 }
 
-# Check out the base branch and pull it. For the main checkout only -- a linked
-# worktree goes through park_worktree instead.
+# Check out the base branch and pull it.
 back_to_base() {
   local out
   out="$(g checkout "$BASE" 2>&1)" || { tail_of "$out"; stop "git checkout $BASE failed"; }
   pull_base
-}
-
-# The checkout that has BASE checked out, if any.
-base_holder() {
-  g worktree list --porcelain | awk -v want="branch refs/heads/$BASE" '
-    /^worktree / { p = substr($0, 10) }
-    $0 == want   { print p; exit }'
-}
-
-# Fast-forward BASE where some other checkout -- normally the main checkout --
-# has it, so the user's base is current. Prints what happened, for the RESULT
-# line. Never a STOP: local changes there are their owner's, and git refuses
-# (rather than overwrites) when they are in the way.
-update_base_holder() {
-  local holder out
-  holder="$(base_holder)"
-  if [ -z "$holder" ]; then
-    echo "no checkout has $BASE checked out"
-  elif out="$(git -C "$holder" merge --ff-only --quiet "origin/$BASE" 2>&1)"; then
-    echo "$BASE fast-forwarded in $holder"
-  else
-    echo "$BASE NOT updated in $holder -- $(one_line "$out")"
-  fi
-}
-
-# A linked worktree after its branch is merged: update BASE where it lives,
-# move this worktree onto origin/BASE (detached), and delete the branch when $1
-# says it is safe. The tree is clean here: everything was committed.
-park_worktree() {
-  local safe="$1" what="$2" note out kept
-  note="$(update_base_holder)"
-  out="$(g checkout --quiet --detach "origin/$BASE" 2>&1)" \
-    || { tail_of "$out"; stop "git checkout --detach origin/$BASE failed -- $what; $note"; }
-  if [ "$safe" = "yes" ] && g branch -D "$CUR" >/dev/null 2>&1; then
-    kept="deleted $CUR"
-  else
-    kept="kept local $CUR (its tip is not the merged commit)"
-  fi
-  echo "RESULT: $what -- $note; this worktree is now on origin/$BASE (detached), $kept"
 }
 
 # ---------------------------------------------------------------------------
@@ -425,11 +385,6 @@ park_worktree() {
 
 print_state() {
   echo "REPO=$REPO"
-  if [ $IS_WORKTREE -eq 1 ]; then
-    echo "WORKTREE=yes ($BASE is checked out in: $(base_holder))"
-  else
-    echo "WORKTREE=no"
-  fi
   echo "BASE=$BASE"
   echo "BRANCH=$CUR"
   echo "CHANGED_FILES=$DIRTY"
@@ -471,26 +426,10 @@ if [ "$CMD" = "sync" ]; then
   read_state
   case "$CASE" in
     C)
-      if [ $DETACHED -eq 1 ]; then
-        note="$(update_base_holder)"
-        out="$(g checkout --quiet --detach "origin/$BASE" 2>&1)" \
-          || { tail_of "$out"; stop "git checkout --detach origin/$BASE failed"; }
-        echo "RESULT: on origin/$BASE (detached) -- $note"
-      else
-        pull_base
-        echo "RESULT: on $BASE, pulled"
-      fi
+      pull_base
+      echo "RESULT: on $BASE, pulled"
       ;;
     B)
-      if [ $IS_WORKTREE -eq 1 ]; then
-        # Nothing on the branch yet: it stays -- it is this worktree's name --
-        # and only catches up with origin/BASE.
-        note="$(update_base_holder)"
-        out="$(g merge --ff-only --quiet "origin/$BASE" 2>&1)" \
-          || { tail_of "$out"; stop "git merge --ff-only origin/$BASE failed on $CUR"; }
-        echo "RESULT: no changes on $CUR -- $note; $CUR fast-forwarded to origin/$BASE"
-        exit 0
-      fi
       back_to_base
       # -d, not -D: git refuses if the branch has anything not merged.
       if g branch -d "$CUR" >/dev/null 2>&1; then
@@ -501,10 +440,6 @@ if [ "$CMD" = "sync" ]; then
       ;;
     B_MERGED)
       # Safe to force-delete: its exact head commit is PR #$MERGED_PR, already squash-merged.
-      if [ $IS_WORKTREE -eq 1 ]; then
-        park_worktree yes "$CUR was already merged in PR #$MERGED_PR"
-        exit 0
-      fi
       back_to_base
       g branch -D "$CUR" >/dev/null 2>&1
       echo "RESULT: $CUR was already merged in PR #$MERGED_PR -- back on $BASE, pulled, deleted local $CUR"
@@ -592,11 +527,6 @@ merge_and_return() {
   fi
 
   # Back to base. The tree is clean: everything was committed above.
-  if [ $IS_WORKTREE -eq 1 ]; then
-    g fetch --prune origin >/dev/null 2>&1
-    park_worktree "$SAFE" "merged $PR_URL"
-    exit 0
-  fi
   back_to_base
   g fetch --prune origin >/dev/null 2>&1
   if [ "$SAFE" = "yes" ]; then
@@ -641,8 +571,8 @@ EOF
   PR_URL="$(open_pr_for_branch)"
   [ -n "$PR_URL" ] || stop "the resolved merge is pushed, but $CUR has no open PR into $BASE -- run /git-pr again to open one"
   echo "PR: $PR_URL"
-  if [ $NO_MERGE -eq 1 ]; then
-    echo "RESULT: conflicts with $BASE resolved and pushed, PR open, not merged (--no-merge): $PR_URL -- still on $CUR"
+  if [ $MERGE -eq 0 ]; then
+    echo "RESULT: conflicts with $BASE resolved and pushed, PR open, not merged (no --merge): $PR_URL -- still on $CUR"
     exit 0
   fi
   merge_and_return
@@ -652,7 +582,7 @@ fi
 
 [ -n "$MSG_FILE" ] || stop "ship needs --message-file - (the message on stdin)"
 if [ "$MSG_FILE" = "-" ]; then
-  MSG_FILE="$(mktemp "${TMPDIR:-/tmp}/git-pr-msg.XXXXXX")"
+  MSG_FILE="$(mktemp "$GITDIR/git-pr-msg.XXXXXX")"
   TMP_FILES="$TMP_FILES $MSG_FILE"
   cat > "$MSG_FILE"
 else
@@ -692,7 +622,6 @@ fi
 if [ "$CASE" = "A_NEW_BRANCH" ]; then
   out="$(g checkout -b "$NEW_BRANCH" 2>&1)" || { tail_of "$out"; stop "git checkout -b $NEW_BRANCH failed"; }
   CUR="$NEW_BRANCH"
-  DETACHED=0
 fi
 
 # 1. commit
@@ -708,7 +637,7 @@ push_branch
 # 3. PR -- reuse an open one for this branch, else create it
 PR_URL="$(open_pr_for_branch)"
 if [ -z "$PR_URL" ]; then
-  BODY_FILE="$(mktemp "${TMPDIR:-/tmp}/git-pr-body.XXXXXX")"
+  BODY_FILE="$(mktemp "$GITDIR/git-pr-body.XXXXXX")"
   TMP_FILES="$TMP_FILES $BODY_FILE"
   sed '1d' "$MSG_FILE" | tr -d '\r' | sed '/./,$!d' > "$BODY_FILE"
   out="$(gh pr create -R "$REPO_NWO" --base "$BASE" --head "$CUR" --title "$TITLE" --body-file "$BODY_FILE" --assignee @me 2>&1)" \
@@ -718,8 +647,8 @@ if [ -z "$PR_URL" ]; then
 fi
 echo "PR: $PR_URL"
 
-if [ $NO_MERGE -eq 1 ]; then
-  echo "RESULT: PR open, not merged (--no-merge): $PR_URL -- still on $CUR"
+if [ $MERGE -eq 0 ]; then
+  echo "RESULT: PR open, not merged (no --merge): $PR_URL -- still on $CUR"
   exit 0
 fi
 

@@ -3,7 +3,8 @@ name: brainstorm
 description: Think a decision through — explore an idea, compare approaches, sketch a design, plan a change, research feasibility or prior art. A read-only thinking partner that ends in a recommendation, not an edit.
 disable-model-invocation: true
 argument-hint: "<idea, problem, or decision to think through>"
-allowed-tools: ["Read", "Grep", "Glob", "WebSearch", "WebFetch", "Agent", "AskUserQuestion", "Bash(git status:*)", "Bash(git log:*)", "Bash(git diff:*)", "Bash(git show:*)", "Bash(git blame:*)", "Bash(git branch --show-current)", "Bash(rg:*)", "Bash(ls:*)", "Bash(wc:*)"]
+disallowed-tools: ["WebSearch", "WebFetch"]
+allowed-tools: ["Read", "Grep", "Glob", "AskUserQuestion"]
 ---
 
 # brainstorm Skill
@@ -46,8 +47,8 @@ If you are unsure whether the user is asking you to write, **assume they are not
 ## What you MAY do
 
 - Read files, search the codebase, run read-only shell commands.
-- Spawn read-only subagents (`Explore`) for wide searches. Any subagent you spawn inherits the hard rule — read-only agent types only.
-- Research on the web — prior art, library trade-offs, how others solved it.
+- Spawn read-only subagents (`Explore`) for wide searches. Any subagent you spawn inherits the hard rule — read-only agent types only. Subagents are not pre-approved here.
+- Draw on what you already know about prior art and library trade-offs. `WebSearch` and `WebFetch` are removed from this skill: the repo may hold client data, and a query or URL would carry it out. If web research is needed, say so and let the user do it outside this skill.
 - Sketch code, designs, diagrams, and diffs **inline** as illustration.
 - Ask clarifying questions when different readings lead to materially different work.
 

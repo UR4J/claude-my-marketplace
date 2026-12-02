@@ -33,12 +33,5 @@
     "./skills/update-docs",
     "./skills/update-feature-docs",
     "./skills/update-readme"
-  ],
-  "mcpServers": {
-    "mermaid": {
-      "url": "https://mcp.mermaid.ai/mcp",
-      "type": "http",
-      "description": "Mermaid diagram syntax validation for generated documentation"
-    }
-  }
+  ]
 }
